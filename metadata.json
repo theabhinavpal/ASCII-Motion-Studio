@@ -1,0 +1,6 @@
+{
+  "name": "ASCII Motion Studio",
+  "description": "Transform photographs into living, full-color ASCII art with cinematic particle assembly animation, real-time controls, and PNG or video export directly in your browser.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
