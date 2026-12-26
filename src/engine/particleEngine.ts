@@ -912,12 +912,11 @@ export class AsciiParticleEngine {
       let b: number;
 
       if (colorMode === 'original') {
-        // Gentle lift compensates for dark spacing between character strokes without clipping highlights
-        r = Math.min(255, Math.round(rArr[i] * 1.12));
-        g = Math.min(255, Math.round(gArr[i] * 1.12));
-        b = Math.min(255, Math.round(bArr[i] * 1.12));
+        r = rArr[i];
+        g = gArr[i];
+        b = bArr[i];
       } else if (colorMode === 'monochrome') {
-        const l = Math.min(255, Math.round(lumArr[i] * 1.06));
+        const l = lumArr[i];
         r = l;
         g = l;
         b = l;
@@ -1701,9 +1700,10 @@ export class AsciiParticleEngine {
         this.glRenderer.clear(this.config.background);
         return;
       }
-      // Match crisp 128x128 TEXTURE_2D_ARRAY slice hosting 104px bold glyph
-      const spriteH = layout.fontSize * (128 / 104);
-      const spriteW = spriteH;
+      // Match crisp 128x128 TEXTURE_2D_ARRAY slice hosting 100px bold glyph while covering full cell with zero seams
+      const glyphSize = layout.fontSize * (128 / 100);
+      const spriteW = Math.max(layout.cellW + 1.0, glyphSize);
+      const spriteH = Math.max(layout.cellH + 1.0, glyphSize);
 
       this.glRenderer.render({
         width: this.displayW,
@@ -1715,6 +1715,7 @@ export class AsciiParticleEngine {
         drawH: layout.drawH,
         spriteW,
         spriteH,
+        glyphSize,
         cellW: layout.cellW,
         cellH: layout.cellH,
         progress: this.progress,
@@ -1860,16 +1861,18 @@ export class AsciiParticleEngine {
     if (progress >= 0.999) {
       const { cellW, cellH } = layout;
       if (bgFill) {
-        // Subtle exact-cell tonal backing matches live WebGL2 clarity on PNG & video exports
-        ctx.globalAlpha = 0.22;
-        const halfW = cellW * 0.5;
-        const halfH = cellH * 0.5;
+        // Seamless exact-cell tonal backing matches live WebGL2 clarity on PNG & video exports
+        ctx.globalAlpha = bgMode === 'dark-grey' ? 0.34 : 0.42;
+        const halfW = cellW * 0.5 + 0.25;
+        const halfH = cellH * 0.5 + 0.25;
+        const rectW = cellW + 0.5;
+        const rectH = cellH + 0.5;
         for (let i = 0; i < n; i++) {
           const dx = disp ? disp[i * 2] : 0;
           const dy = disp ? disp[i * 2 + 1] : 0;
           if (Math.abs(dx) + Math.abs(dy) > 2) continue;
           ctx.fillStyle = colors[i];
-          ctx.fillRect(drawX + txArr[i] * drawW - halfW, drawY + tyArr[i] * drawH - halfH, cellW, cellH);
+          ctx.fillRect(drawX + txArr[i] * drawW - halfW, drawY + tyArr[i] * drawH - halfH, rectW, rectH);
         }
       }
       ctx.globalAlpha = 1;

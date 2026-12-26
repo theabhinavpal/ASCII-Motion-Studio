@@ -147,6 +147,7 @@ in float vDispFade;
 
 uniform sampler2DArray uAtlas;
 uniform vec2 uCellSize;
+uniform float uGlyphSize;  // square side length (CSS px) of glyph slice inside quad
 uniform float uGlow;       // 0..1
 uniform float uScanlines;  // 0 or 1
 uniform float uDpr;
@@ -155,18 +156,21 @@ uniform float uFillBoost;  // exact-cell-clipped backing tone (0 on transparent)
 out vec4 outColor;
 
 void main() {
-  // Sharp, faithful glyph silhouette (no fat double-boost bloat)
-  float mask = texture(uAtlas, vec3(vUv, vGlyphLayer)).a;
-  float glyphAlpha = clamp(mask * 1.14 * (1.0 + uGlow * 0.20), 0.0, 1.0);
+  // Sample glyph in distortion-free square space regardless of cell-coverage quad dimensions
+  vec2 glyphUv = vCellLocal / max(1.0, uGlyphSize) + 0.5;
+  float inGlyph = step(0.0, glyphUv.x) * step(glyphUv.x, 1.0) * step(0.0, glyphUv.y) * step(glyphUv.y, 1.0);
+  float mask = texture(uAtlas, vec3(clamp(glyphUv, 0.0, 1.0), vGlyphLayer)).a * inGlyph;
+  float glyphAlpha = clamp(mask * 1.18 * (1.0 + uGlow * 0.20), 0.0, 1.0);
 
-  // Strict cell-bounded tonal backing ONLY when settled & undisplaced -> zero smear across neighboring cells!
+  // Strict cell-bounded tonal backing ONLY when settled & undisplaced (+0.35px half-pixel seam guard)
   vec2 localAbs = abs(vCellLocal);
-  float inCell = step(localAbs.x, uCellSize.x * 0.5) * step(localAbs.y, uCellSize.y * 0.5);
+  float inCell = step(localAbs.x, uCellSize.x * 0.5 + 0.35) * step(localAbs.y, uCellSize.y * 0.5 + 0.35);
   float backingAlpha = inCell * vSettle * vDispFade * uFillBoost;
 
   float coverage = max(glyphAlpha, backingAlpha);
-  vec3 glyphCol = min(vColor * (1.0 + vKinetic + uGlow * 0.18 * mask), vec3(1.0));
-  vec3 col = mix(vColor * 0.90, glyphCol, clamp(glyphAlpha / max(0.001, coverage), 0.0, 1.0));
+  vec3 backingCol = vColor * 0.88;
+  vec3 glyphCol = min(vColor * (1.18 + vKinetic + uGlow * 0.18 * mask) + vec3(0.05 * mask), vec3(1.0));
+  vec3 col = mix(backingCol, glyphCol, clamp(glyphAlpha / max(0.001, coverage), 0.0, 1.0));
 
   if (uScanlines > 0.5) {
     float cssY = gl_FragCoord.y / max(1.0, uDpr);
@@ -193,7 +197,7 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
 
 const GLYPH_ALPHA_LUT = new Uint8Array(256);
 for (let a = 1; a < 256; a++) {
-  GLYPH_ALPHA_LUT[a] = Math.min(255, Math.round(Math.pow(a / 255, 0.78) * 1.05 * 255));
+  GLYPH_ALPHA_LUT[a] = Math.min(255, Math.round(Math.pow(a / 255, 0.72) * 1.12 * 255));
 }
 
 export interface WebGLParticlePayload {
@@ -217,6 +221,7 @@ export interface WebGLFrameParams {
   drawH: number;
   spriteW: number;
   spriteH: number;
+  glyphSize: number;
   cellW: number;
   cellH: number;
   progress: number;
@@ -348,6 +353,7 @@ export class WebGLAsciiRenderer {
         'uDrawRect',
         'uSpriteSize',
         'uCellSize',
+        'uGlyphSize',
         'uProgress',
         'uAmbientTime',
         'uStyle',
@@ -415,7 +421,7 @@ export class WebGLAsciiRenderer {
       null
     );
 
-    ctx.font = '700 104px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = '700 100px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#ffffff';
@@ -563,8 +569,9 @@ export class WebGLAsciiRenderer {
     gl.useProgram(prog);
     gl.bindVertexArray(vao);
 
-    const fillBoost = params.background === 'transparent' ? 0 : 0.24;
-    const staticKey = `${params.width}|${params.height}|${params.dpr}|${params.drawX.toFixed(1)}|${params.drawY.toFixed(1)}|${params.drawW.toFixed(1)}|${params.drawH.toFixed(1)}|${params.spriteW.toFixed(2)}|${params.cellW.toFixed(2)}|${params.cellH.toFixed(2)}|${params.style}|${params.glow}|${params.scanlines ? 1 : 0}|${fillBoost}`;
+    const fillBoost =
+      params.background === 'transparent' ? 0 : params.background === 'dark-grey' ? 0.38 : 0.48;
+    const staticKey = `${params.width}|${params.height}|${params.dpr}|${params.drawX.toFixed(1)}|${params.drawY.toFixed(1)}|${params.drawW.toFixed(1)}|${params.drawH.toFixed(1)}|${params.spriteW.toFixed(2)}|${params.spriteH.toFixed(2)}|${params.glyphSize.toFixed(2)}|${params.cellW.toFixed(2)}|${params.cellH.toFixed(2)}|${params.style}|${params.glow}|${params.scanlines ? 1 : 0}|${fillBoost}`;
     if (staticKey !== this.lastStaticKey) {
       this.lastStaticKey = staticKey;
       gl.activeTexture(gl.TEXTURE0);
@@ -573,6 +580,7 @@ export class WebGLAsciiRenderer {
       gl.uniform4f(this.uniforms.uDrawRect, params.drawX, params.drawY, params.drawW, params.drawH);
       gl.uniform2f(this.uniforms.uSpriteSize, params.spriteW, params.spriteH);
       gl.uniform2f(this.uniforms.uCellSize, params.cellW, params.cellH);
+      gl.uniform1f(this.uniforms.uGlyphSize, params.glyphSize);
       const styleInt = params.style === 'assembly' ? 0 : params.style === 'scatter' ? 1 : 2;
       gl.uniform1i(this.uniforms.uStyle, styleInt);
       gl.uniform1f(this.uniforms.uGlow, params.glow / 100);

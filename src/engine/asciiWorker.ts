@@ -230,13 +230,14 @@ export function convertPixelsToAsciiGrid(req: WorkerRequest): WorkerSuccessRespo
         nCount++;
       }
       const neighborAvg = nCount > 0 ? nSum / nCount : baseLum;
-      const edgeLum = baseLum + (baseLum - neighborAvg) * 0.72;
-      // Blend 42% toward percentile-normalized range so flat photos gain depth without blowing out dark scenes
+      // Gentle unsharp mask keeps eyes, lips, and edges crisp without noisy halos on smooth skin
+      const edgeLum = baseLum + (baseLum - neighborAvg) * 0.30;
+      // Blend 22% toward percentile-normalized range for subtle depth without flattening contrasty photos
       const normRaw = hasUsableRange ? (edgeLum - pLow) * invRange : edgeLum;
-      const sharpLum = Math.max(0, Math.min(255, edgeLum * 0.58 + normRaw * 0.42));
+      const sharpLum = Math.max(0, Math.min(255, edgeLum * 0.78 + normRaw * 0.22));
       const lum = Math.round(baseLum);
       const normLum = sharpLum / 255;
-      const shaped = Math.pow(normLum, 0.80);
+      const shaped = Math.pow(normLum, 0.90);
 
       let classicIdx: number;
       let chosenIdx: number;
@@ -267,10 +268,9 @@ export function convertPixelsToAsciiGrid(req: WorkerRequest): WorkerSuccessRespo
         if (!isTransparent && !isSpace && (!skipPureDark || lum >= 8)) {
           tempCol[activeCount] = col;
           tempRow[activeCount] = row;
-          const gain = lum > 0 ? Math.min(1.42, 1.08 + (1 - lum / 255) * 0.34) : 1;
-          tempR[activeCount] = Math.min(255, Math.round(r * gain));
-          tempG[activeCount] = Math.min(255, Math.round(g * gain));
-          tempB[activeCount] = Math.min(255, Math.round(b * gain));
+          tempR[activeCount] = r;
+          tempG[activeCount] = g;
+          tempB[activeCount] = b;
           tempLum[activeCount] = lum;
           tempCharIdx[activeCount] = chosenIdx;
           activeCount++;
@@ -291,11 +291,10 @@ export function convertPixelsToAsciiGrid(req: WorkerRequest): WorkerSuccessRespo
       } else if (!isTransparent && !isSpace && !isPitchBlack) {
         tempCol[activeCount] = col;
         tempRow[activeCount] = row;
-        // Compensate perceived brightness drop caused by dark gaps inside ASCII glyphs (preserves hue & ratio)
-        const gain = Math.min(1.38, 1.06 + (1 - normLum) * 0.32);
-        tempR[activeCount] = Math.min(255, Math.round(r * gain));
-        tempG[activeCount] = Math.min(255, Math.round(g * gain));
-        tempB[activeCount] = Math.min(255, Math.round(b * gain));
+        // Store faithful source RGB (no highlight clipping; renderer applies balanced cell backing + glyph contrast)
+        tempR[activeCount] = r;
+        tempG[activeCount] = g;
+        tempB[activeCount] = b;
         tempLum[activeCount] = lum;
         tempCharIdx[activeCount] = chosenIdx;
         activeCount++;
