@@ -54,8 +54,11 @@ export const CHARSET_PRESETS: Record<Exclude<CharsetPreset, 'custom'>, { label: 
   },
   katakana: {
     label: 'Matrix',
-    ramp: ['田', '電', 'カ', 'キ', 'ク', 'ケ', 'コ', 'サ', 'シ', 'ス', '1', '0', ':', '.', ' '],
-    preview: '田電カキク10',
+    ramp: [
+      '$', '8', 'H', 'X', 'N', 'Z', '0', '9', '5', '4',
+      '3', '2', 'Y', '7', '1', '*', '+', '=', ':', '-', '.', ' ',
+    ],
+    preview: '01ZHXN$=+:.-',
   },
 };
 

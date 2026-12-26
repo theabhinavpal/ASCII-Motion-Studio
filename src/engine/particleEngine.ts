@@ -34,6 +34,7 @@ export interface EngineRenderConfig {
   cursorMode: CursorMode;
   glow: number; // 0..100
   scanlines: boolean;
+  matrixMode: boolean;
 }
 
 export interface EngineCallbacks {
@@ -291,6 +292,9 @@ export class AsciiParticleEngine {
 
   // Zero-drift monotonic playback timing
   private rafId: number | null = null;
+  private matrixRafId: number | null = null;
+  private matrixLastPerf = -1;
+  private visibilityListener: (() => void) | null = null;
   private progress = 0;
   private isPlaying = false;
   private playStartPerf = 0;
@@ -323,12 +327,28 @@ export class AsciiParticleEngine {
     if (this.grid && this.usingWebGL) {
       this.uploadAllToWebGL();
     }
+    if (!this.visibilityListener && typeof document !== 'undefined') {
+      this.visibilityListener = () => {
+        if (document.hidden) {
+          this.stopMatrixLoop();
+        } else {
+          this.syncMatrixLoop();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityListener);
+    }
+    this.syncMatrixLoop();
     this.drawCurrentState();
   }
 
   detachCanvas() {
     this.stopLoop();
     this.stopPhysicsLoop();
+    this.stopMatrixLoop();
+    if (this.visibilityListener && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityListener);
+      this.visibilityListener = null;
+    }
     this.glRenderer.dispose();
     this.usingWebGL = false;
     this.canvas = null;
@@ -411,6 +431,7 @@ export class AsciiParticleEngine {
   clearGrid() {
     this.stopLoop();
     this.stopPhysicsLoop();
+    this.stopMatrixLoop();
     this.grid = null;
     this.count = 0;
     this.progress = 0;
@@ -728,6 +749,7 @@ export class AsciiParticleEngine {
     } else {
       this.progress = 1;
       this.isPlaying = false;
+      this.syncMatrixLoop();
       this.drawCurrentState();
       this.callbacks.onFrameProgress?.(1);
       this.callbacks.onStateChange?.(1, false);
@@ -807,6 +829,7 @@ export class AsciiParticleEngine {
       }
     }
 
+    this.syncMatrixLoop();
     this.drawCurrentState();
   }
 
@@ -837,6 +860,7 @@ export class AsciiParticleEngine {
     this.progress = 0;
     this.ambientClock = 0;
     this.isPlaying = true;
+    this.stopMatrixLoop();
     // Anchor to the exact first requestAnimationFrame timestamp to avoid frame-0/1 drift
     this.playStartPerf = -1;
     this.playStartProgress = 0;
@@ -851,6 +875,7 @@ export class AsciiParticleEngine {
     if (!this.isPlaying) return;
     this.isPlaying = false;
     this.stopLoop();
+    this.stopMatrixLoop();
     this.callbacks.onFrameProgress?.(this.progress);
     this.callbacks.onStateChange?.(this.progress, false);
     this.drawCurrentState();
@@ -863,6 +888,7 @@ export class AsciiParticleEngine {
       return;
     }
     this.stopPhysicsLoop();
+    this.stopMatrixLoop();
     this.isPlaying = true;
     this.playStartPerf = -1;
     this.playStartProgress = this.progress;
@@ -888,6 +914,7 @@ export class AsciiParticleEngine {
       this.callbacks.onStateChange?.(1, false);
       this.callbacks.onComplete?.();
     }
+    this.syncMatrixLoop();
   }
 
   private buildColors() {
@@ -1194,6 +1221,7 @@ export class AsciiParticleEngine {
         this.rafId = null;
         this.callbacks.onStateChange?.(1, false);
         this.callbacks.onComplete?.();
+        this.syncMatrixLoop();
         return;
       }
 
@@ -1209,20 +1237,90 @@ export class AsciiParticleEngine {
     }
   }
 
+  private syncMatrixLoop() {
+    const shouldRun =
+      this.config.matrixMode &&
+      Boolean(this.grid) &&
+      Boolean(this.canvas) &&
+      !this.isPlaying &&
+      this.progress >= 0.999 &&
+      this.physicsRafId === null &&
+      !(typeof document !== 'undefined' && document.hidden);
+    if (shouldRun) {
+      this.startMatrixLoop();
+    } else {
+      this.stopMatrixLoop();
+    }
+  }
+
+  private startMatrixLoop() {
+    if (this.matrixRafId !== null) return;
+    this.matrixLastPerf = -1;
+    const tick = (now: number) => {
+      if (
+        !this.config.matrixMode ||
+        !this.grid ||
+        !this.canvas ||
+        this.isPlaying ||
+        this.progress < 0.999 ||
+        this.physicsRafId !== null ||
+        (typeof document !== 'undefined' && document.hidden)
+      ) {
+        this.matrixRafId = null;
+        this.matrixLastPerf = -1;
+        return;
+      }
+      if (this.matrixLastPerf < 0) {
+        this.matrixLastPerf = now;
+      } else {
+        const dtSec = Math.min(0.05, Math.max(0, (now - this.matrixLastPerf) * 0.001));
+        this.matrixLastPerf = now;
+        this.ambientClock += dtSec;
+      }
+      this.drawCurrentState();
+      this.matrixRafId = requestAnimationFrame(tick);
+    };
+    this.matrixRafId = requestAnimationFrame(tick);
+  }
+
+  private stopMatrixLoop() {
+    if (this.matrixRafId !== null) {
+      cancelAnimationFrame(this.matrixRafId);
+      this.matrixRafId = null;
+      this.matrixLastPerf = -1;
+    }
+  }
+
+  private getMatrixRainColor(): [number, number, number] {
+    const { colorMode, customColor } = this.config;
+    if (colorMode === 'amber') return [245 / 255, 168 / 255, 36 / 255];
+    if (colorMode === 'custom') {
+      const [r, g, b] = parseHexColor(customColor);
+      return [r / 255, g / 255, b / 255];
+    }
+    if (colorMode === 'monochrome') return [0.78, 0.88, 0.82];
+    if (colorMode === 'thermal') return [250 / 255, 134 / 255, 24 / 255];
+    // Classic neon Matrix phosphor green for Emerald & Original
+    return [34 / 255, 232 / 255, 106 / 255];
+  }
+
   /** dt-normalized 120 Hz spring physics loop executing in one single WebGL bufferSubData + draw call */
   private startPhysicsLoop() {
     if (this.physicsRafId !== null) return;
+    this.stopMatrixLoop();
     let lastTime = performance.now();
     let smoothedDt = 8.333;
 
     const step = (now: number) => {
       if (!this.grid || !this.canvas || this.isPlaying || this.progress < 0.999) {
         this.physicsRafId = null;
+        this.syncMatrixLoop();
         return;
       }
       const mode = this.config.cursorMode;
       if (mode === 'off' || mode === 'spotlight') {
         this.physicsRafId = null;
+        this.syncMatrixLoop();
         return;
       }
 
@@ -1230,6 +1328,9 @@ export class AsciiParticleEngine {
       lastTime = now;
       smoothedDt = smoothedDt * 0.7 + rawDt * 0.3;
       const dtFactor = smoothedDt / 8.333;
+      if (this.config.matrixMode) {
+        this.ambientClock += rawDt * 0.001;
+      }
 
       const layout = this.getCachedLayout();
       if (!layout) {
@@ -1635,6 +1736,7 @@ export class AsciiParticleEngine {
           this.glRenderer.uploadDisplacements(disp);
         }
         this.physicsRafId = null;
+        this.syncMatrixLoop();
         this.drawCurrentState();
         return;
       }
@@ -1654,6 +1756,7 @@ export class AsciiParticleEngine {
           this.glRenderer.uploadDisplacements(disp);
         }
         this.physicsRafId = null;
+        this.syncMatrixLoop();
         this.drawCurrentState();
         return;
       }
@@ -1725,6 +1828,10 @@ export class AsciiParticleEngine {
         charSize: this.config.charSize,
         glow: this.config.glow,
         scanlines: this.config.scanlines,
+        matrixMode: this.config.matrixMode,
+        gridCols: this.grid?.cols ?? 1,
+        gridRows: this.grid?.rows ?? 1,
+        rainColor: this.getMatrixRainColor(),
       });
       return;
     }
@@ -1858,11 +1965,70 @@ export class AsciiParticleEngine {
     const colors = this.ensureColorStyles();
     const disp = opts?.includeDisplacement ? this.dispInterleaved : null;
 
+    const isMatrix = this.config.matrixMode;
+    const matrixGlyphs = isMatrix && this.uniqueGlyphs.length > 0 ? this.uniqueGlyphs : null;
+    const matrixCols = this.grid.cols;
+    const matrixRows = this.grid.rows;
+    const rainRgb = isMatrix ? this.getMatrixRainColor() : null;
+    const rainR = rainRgb ? Math.round(rainRgb[0] * 255) : 34;
+    const rainG = rainRgb ? Math.round(rainRgb[1] * 255) : 232;
+    const rainB = rainRgb ? Math.round(rainRgb[2] * 255) : 106;
+
+    const hashFrac = (v: number) => {
+      const s = Math.sin(v * 127.1 + 311.7) * 43758.5453123;
+      return s - Math.floor(s);
+    };
+
+    // Sparse, quiet atmospheric Matrix digital rain behind portrait on opaque exports
+    if (isMatrix && bgFill && matrixGlyphs) {
+      const bgCellH = Math.max(9, Math.min(20, Math.round(layout.cellH * 1.25)));
+      const bgCellW = Math.max(7, Math.round(bgCellH * 0.68));
+      const bgCols = Math.ceil(width / bgCellW);
+      const bgRows = Math.ceil(height / bgCellH);
+      const bgMaxIdx = Math.max(1, matrixGlyphs.length - 4);
+      ctx.save();
+      ctx.font = `700 ${Math.round(bgCellH * 0.78)}px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (let c = 0; c < bgCols; c++) {
+        const s1 = hashFrac(c * 1.73 + 3.1);
+        const s2 = hashFrac(c * 3.19 + 19.7);
+        if (s2 < 0.42) continue;
+        const speed = 2.1 + s1 * 4.4;
+        const len = 7 + s2 * 14;
+        const cycle = bgRows + len + 14 + hashFrac(c * 5.7) * 24;
+        const head = ((ambientTime * speed + s1 * cycle) % cycle) - 3;
+        const cx = (c + 0.5) * bgCellW;
+        const startR = Math.max(0, Math.floor(head - len * 2.2));
+        const endR = Math.min(bgRows - 1, Math.ceil(head + 1.4));
+        for (let r = startR; r <= endR; r++) {
+          const dist = head - r;
+          const headGlow = dist >= -1.15 && dist <= 1.15 ? 1 - Math.abs(dist) / 1.15 : 0;
+          const trail = dist >= 0 ? Math.exp(-dist / Math.max(1, len * 0.50)) : 0;
+          const rain = Math.max(headGlow, trail);
+          if (rain < 0.08) continue;
+          const tick = Math.floor(ambientTime * (1.5 + headGlow * 5.5) + hashFrac(c * 13.7 + r * 29.3) * 13);
+          const ch = matrixGlyphs[Math.floor(hashFrac(c * 1.3 + r * 7.9 + tick * 2.71) * bgMaxIdx)];
+          ctx.globalAlpha = Math.min(1, rain * (0.12 + headGlow * 0.24));
+          if (headGlow > 0.45) {
+            ctx.fillStyle = `rgb(${Math.min(255, Math.round(rainR * 0.5 + 140))},${Math.min(255, Math.round(rainG * 0.5 + 188))},${Math.min(255, Math.round(rainB * 0.5 + 158))})`;
+          } else {
+            ctx.fillStyle = `rgb(${Math.round(rainR * 0.80)},${Math.round(rainG * 0.80)},${Math.round(rainB * 0.80)})`;
+          }
+          ctx.fillText(ch, cx, (r + 0.5) * bgCellH);
+        }
+      }
+      ctx.restore();
+      ctx.font = fontString;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+    }
+
     if (progress >= 0.999) {
       const { cellW, cellH } = layout;
       if (bgFill) {
-        // Seamless exact-cell tonal backing matches live WebGL2 clarity on PNG & video exports
-        ctx.globalAlpha = bgMode === 'dark-grey' ? 0.34 : 0.42;
+        // Balanced cell backing keeps Matrix portraits crisp and recognizable
+        ctx.globalAlpha = isMatrix ? 0.30 : bgMode === 'dark-grey' ? 0.34 : 0.42;
         const halfW = cellW * 0.5 + 0.25;
         const halfH = cellH * 0.5 + 0.25;
         const rectW = cellW + 0.5;
@@ -1876,11 +2042,47 @@ export class AsciiParticleEngine {
         }
       }
       ctx.globalAlpha = 1;
+      const colorFloats = isMatrix ? this.colorFloatRgb : null;
+      const swapCount = matrixGlyphs ? Math.max(1, matrixGlyphs.length - 4) : 1;
       for (let i = 0; i < n; i++) {
         const dx = disp ? disp[i * 2] : 0;
         const dy = disp ? disp[i * 2 + 1] : 0;
-        ctx.fillStyle = colors[i];
-        ctx.fillText(chars[i], drawX + txArr[i] * drawW + dx, drawY + tyArr[i] * drawH + dy);
+        let ch = chars[i];
+        if (isMatrix && colorFloats && matrixGlyphs) {
+          const col = Math.floor(txArr[i] * matrixCols);
+          const row = Math.floor(tyArr[i] * matrixRows);
+          const s1 = hashFrac(col * 1.37 + 11.7);
+          const s2 = hashFrac(col * 2.91 + 47.3);
+          const activeCol = s2 >= 0.12;
+          const speed = 3.2 + s1 * 5.8;
+          const trailLen = 9 + s2 * 16;
+          const cycle = matrixRows + trailLen + 14 + hashFrac(col * 5.1) * 22;
+          const head = ((ambientTime * speed + s1 * cycle) % cycle) - 4;
+          const dist = head - row;
+          const headGlow = activeCol && dist >= -1.35 && dist <= 1.35 ? 1 - Math.abs(dist) / 1.35 : 0;
+          const trail = activeCol && dist >= 0 ? Math.exp(-dist / Math.max(1, trailLen * 0.55)) : 0;
+          if (headGlow > 0.35) {
+            const tick = Math.floor(ambientTime * 7.5 + hashFrac(col * 13.7 + row * 29.3) * 17);
+            ch = matrixGlyphs[Math.floor(hashFrac(col * 1.7 + row * 3.1 + tick * 2.91) * swapCount)];
+          }
+          const o = i * 3;
+          const energy = 0.96 + trail * 0.42 + headGlow * 0.58;
+          const lr = Math.min(255, Math.round(colorFloats[o] * 255 * energy));
+          const lg = Math.min(255, Math.round(colorFloats[o + 1] * 255 * energy));
+          const lb = Math.min(255, Math.round(colorFloats[o + 2] * 255 * energy));
+          if (headGlow > 0.08) {
+            const blend = headGlow * 0.62;
+            const hr = Math.min(255, Math.round(colorFloats[o] * 255 * 0.52 + 158));
+            const hg = Math.min(255, Math.round(colorFloats[o + 1] * 255 * 0.52 + 199));
+            const hb = Math.min(255, Math.round(colorFloats[o + 2] * 255 * 0.52 + 173));
+            ctx.fillStyle = `rgb(${Math.round(lr + (hr - lr) * blend)},${Math.round(lg + (hg - lg) * blend)},${Math.round(lb + (hb - lb) * blend)})`;
+          } else {
+            ctx.fillStyle = `rgb(${lr},${lg},${lb})`;
+          }
+        } else {
+          ctx.fillStyle = colors[i];
+        }
+        ctx.fillText(ch, drawX + txArr[i] * drawW + dx, drawY + tyArr[i] * drawH + dy);
       }
       if (!opts?.skipEffects) {
         this.applyFinishingEffects(ctx, width, height, this.config.glow, this.config.scanlines);
@@ -1992,7 +2194,7 @@ export class AsciiParticleEngine {
       background: this.config.background,
       charSize: this.config.charSize,
       paddingFraction: 0.03,
-      ambientTime: 0,
+      ambientTime: this.ambientClock,
       skipScramble: true,
     });
     return canvas;
@@ -2015,7 +2217,7 @@ export class AsciiParticleEngine {
       forceOpaqueBackground: getBackgroundFill(this.config.background) ?? '#000000',
       charSize: this.config.charSize,
       paddingFraction: 0.03,
-      ambientTime: 0,
+      ambientTime: this.ambientClock,
       skipScramble: true,
     });
 

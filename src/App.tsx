@@ -82,6 +82,10 @@ export default function App() {
   const copyTimerRef = useRef<number | null>(null);
   const recomputeTimerRef = useRef<number | null>(null);
   const fontsRefreshedRef = useRef(false);
+  const preMatrixRef = useRef<{
+    colorMode: AsciiSettings['colorMode'] | null;
+    background: AsciiSettings['background'] | null;
+  } | null>(null);
 
   const [sourceMeta, setSourceMeta] = useState<SourceImageMeta | null>(null);
   const [grid, setGrid] = useState<AsciiGridData | null>(null);
@@ -155,6 +159,7 @@ export default function App() {
         cursorMode: DEFAULT_SETTINGS.cursorMode,
         glow: DEFAULT_SETTINGS.adjustments.glow,
         scanlines: DEFAULT_SETTINGS.adjustments.scanlines,
+        matrixMode: DEFAULT_SETTINGS.charsetPreset === 'katakana',
       },
       {
         onStateChange: (p, playing) => {
@@ -244,6 +249,7 @@ export default function App() {
         cursorMode: next.cursorMode,
         glow: next.adjustments.glow,
         scanlines: next.adjustments.scanlines,
+        matrixMode: next.charsetPreset === 'katakana',
       },
       { replayIfStyleChanged }
     );
@@ -315,7 +321,52 @@ export default function App() {
 
   const handleSettingsChange = useCallback(
     (patch: Partial<AsciiSettings>) => {
-      const next: AsciiSettings = { ...settingsRef.current, ...patch };
+      const prev = settingsRef.current;
+      const enteringMatrix =
+        patch.charsetPreset === 'katakana' && prev.charsetPreset !== 'katakana';
+      const leavingMatrix =
+        prev.charsetPreset === 'katakana' &&
+        patch.charsetPreset !== undefined &&
+        patch.charsetPreset !== 'katakana';
+
+      let matrixOverrides: Partial<AsciiSettings> = {};
+      if (enteringMatrix) {
+        preMatrixRef.current = {
+          colorMode: patch.colorMode !== undefined ? null : prev.colorMode,
+          background: patch.background !== undefined ? null : prev.background,
+        };
+        matrixOverrides = {
+          colorMode: patch.colorMode ?? 'emerald',
+          background:
+            patch.background ??
+            (prev.background === 'transparent' ? 'transparent' : 'black'),
+        };
+      } else if (leavingMatrix) {
+        const saved = preMatrixRef.current;
+        preMatrixRef.current = null;
+        if (saved) {
+          if (patch.colorMode === undefined && saved.colorMode !== null) {
+            matrixOverrides.colorMode = saved.colorMode;
+          }
+          if (patch.background === undefined && saved.background !== null) {
+            matrixOverrides.background = saved.background;
+          }
+        }
+      } else if (prev.charsetPreset === 'katakana' && preMatrixRef.current) {
+        // Respect explicit color/background choices made while inside Matrix
+        if (patch.colorMode !== undefined) {
+          preMatrixRef.current.colorMode = null;
+        }
+        if (patch.background !== undefined) {
+          preMatrixRef.current.background = null;
+        }
+      }
+
+      const next: AsciiSettings = {
+        ...prev,
+        ...patch,
+        ...matrixOverrides,
+      };
       settingsRef.current = next;
       setSettings(next);
 
@@ -495,6 +546,7 @@ export default function App() {
 
   const handleReset = useCallback(() => {
     processingTokenRef.current++;
+    preMatrixRef.current = null;
     if (recomputeTimerRef.current) window.clearTimeout(recomputeTimerRef.current);
     exportAbortRef.current?.abort();
     engineRef.current?.detachCanvas();

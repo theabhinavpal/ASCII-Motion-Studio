@@ -26,8 +26,8 @@ uniform float uProgress;      // 0..1 master animation timeline
 uniform float uAmbientTime;   // seconds
 uniform int uStyle;           // 0: assembly, 1: scatter, 2: dissolve
 
-out vec2 vUv;
 out vec2 vCellLocal;
+out vec2 vTargetPos;
 flat out float vGlyphLayer;
 out vec3 vColor;
 out float vAlpha;
@@ -118,8 +118,8 @@ void main() {
   vec2 clip = (posPx / uResolution) * 2.0 - 1.0;
   clip.y = -clip.y;
 
-  vUv = aQuadPos + 0.5;
   vCellLocal = aQuadPos * uSpriteSize;
+  vTargetPos = aTargetPos;
   vGlyphLayer = aMeta.z;
   vColor = aColor;
   vAlpha = alpha;
@@ -136,8 +136,8 @@ const FRAGMENT_SHADER_SRC = `#version 300 es
 precision mediump float;
 precision mediump sampler2DArray;
 
-in vec2 vUv;
 in vec2 vCellLocal;
+in vec2 vTargetPos;
 flat in float vGlyphLayer;
 in vec3 vColor;
 in float vAlpha;
@@ -147,20 +147,65 @@ in float vDispFade;
 
 uniform sampler2DArray uAtlas;
 uniform vec2 uCellSize;
-uniform float uGlyphSize;  // square side length (CSS px) of glyph slice inside quad
-uniform float uGlow;       // 0..1
-uniform float uScanlines;  // 0 or 1
+uniform float uGlyphSize;   // square side length (CSS px) of glyph slice inside quad
+uniform float uGlow;        // 0..1
+uniform float uScanlines;   // 0 or 1
 uniform float uDpr;
-uniform float uFillBoost;  // exact-cell-clipped backing tone (0 on transparent)
+uniform float uFillBoost;   // exact-cell-clipped backing tone (0 on transparent)
+uniform float uMatrixMode;  // 0 or 1
+uniform float uMatrixTime;  // ambient clock seconds
+uniform vec2 uGridSize;     // cols, rows
+uniform float uAtlasCount;  // number of unique glyphs in atlas
 
 out vec4 outColor;
 
+float hash11(float p) {
+  p = fract(p * 0.1031);
+  p *= p + 33.33;
+  p *= p + p;
+  return fract(p);
+}
+
+float hash21(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
 void main() {
+  float layer = vGlyphLayer;
+  float matrixHead = 0.0;
+  float matrixTrail = 0.0;
+
+  if (uMatrixMode > 0.5) {
+    vec2 cell = floor(vTargetPos * uGridSize);
+    float colSeed = hash11(cell.x * 1.37 + 11.7);
+    float colSeed2 = hash11(cell.x * 2.91 + 47.3);
+
+    // Single calm, hypnotic Matrix rain stream per column (movie-accurate cadence, zero strobe chaos)
+    float activeCol = step(0.12, colSeed2);
+    float speed = 3.2 + colSeed * 5.8;
+    float trailLen = 9.0 + colSeed2 * 16.0;
+    float cycle = uGridSize.y + trailLen + 14.0 + hash11(cell.x * 5.1) * 22.0;
+    float head = mod(uMatrixTime * speed + colSeed * cycle, cycle) - 4.0;
+    float dist = head - cell.y;
+    matrixHead = smoothstep(1.35, 0.0, abs(dist)) * activeCol;
+    matrixTrail = step(0.0, dist) * exp(-dist / max(1.0, trailLen * 0.55)) * activeCol;
+
+    // Keep portrait glyphs faithful for crystal-clear likeness; only briefly flicker right at the falling head
+    if (matrixHead > 0.35) {
+      float flipTick = floor(uMatrixTime * 7.5 + hash21(cell) * 17.0);
+      float maxSwap = max(1.0, uAtlasCount - 4.0);
+      layer = floor(hash21(cell * 1.7 + flipTick * 2.91) * maxSwap);
+    }
+  }
+
   // Sample glyph in distortion-free square space regardless of cell-coverage quad dimensions
   vec2 glyphUv = vCellLocal / max(1.0, uGlyphSize) + 0.5;
   float inGlyph = step(0.0, glyphUv.x) * step(glyphUv.x, 1.0) * step(0.0, glyphUv.y) * step(glyphUv.y, 1.0);
-  float mask = texture(uAtlas, vec3(clamp(glyphUv, 0.0, 1.0), vGlyphLayer)).a * inGlyph;
-  float glyphAlpha = clamp(mask * 1.18 * (1.0 + uGlow * 0.20), 0.0, 1.0);
+  float mask = texture(uAtlas, vec3(clamp(glyphUv, 0.0, 1.0), layer)).a * inGlyph;
+  float glowBoost = uGlow * 0.20 + uMatrixMode * (0.08 + matrixHead * 0.24);
+  float glyphAlpha = clamp(mask * 1.18 * (1.0 + glowBoost), 0.0, 1.0);
 
   // Strict cell-bounded tonal backing ONLY when settled & undisplaced (+0.35px half-pixel seam guard)
   vec2 localAbs = abs(vCellLocal);
@@ -168,8 +213,16 @@ void main() {
   float backingAlpha = inCell * vSettle * vDispFade * uFillBoost;
 
   float coverage = max(glyphAlpha, backingAlpha);
-  vec3 backingCol = vColor * 0.88;
+  vec3 backingCol = vColor * (uMatrixMode > 0.5 ? 0.72 : 0.88);
   vec3 glyphCol = min(vColor * (1.18 + vKinetic + uGlow * 0.18 * mask) + vec3(0.05 * mask), vec3(1.0));
+
+  if (uMatrixMode > 0.5) {
+    float rainEnergy = 0.96 + matrixTrail * 0.42 + matrixHead * 0.58;
+    vec3 lit = min(vColor * rainEnergy, vec3(1.0));
+    vec3 headFlash = min(vColor * 0.52 + vec3(0.62, 0.78, 0.68), vec3(1.0));
+    glyphCol = mix(lit, headFlash, matrixHead * 0.62 * mix(0.35, 1.0, vSettle));
+  }
+
   vec3 col = mix(backingCol, glyphCol, clamp(glyphAlpha / max(0.001, coverage), 0.0, 1.0));
 
   if (uScanlines > 0.5) {
@@ -178,6 +231,81 @@ void main() {
   }
 
   float a = coverage * vAlpha;
+  outColor = vec4(col * a, a);
+}
+`;
+
+// Lightweight single-quad atmospheric Matrix digital rain behind the portrait
+const MATRIX_BG_VS = `#version 300 es
+precision highp float;
+in vec2 aQuadPos;
+out vec2 vUv;
+void main() {
+  vUv = aQuadPos + 0.5;
+  gl_Position = vec4(aQuadPos * 2.0, 0.0, 1.0);
+}
+`;
+
+const MATRIX_BG_FS = `#version 300 es
+precision mediump float;
+precision mediump sampler2DArray;
+
+in vec2 vUv;
+uniform vec2 uResolution;
+uniform float uTime;
+uniform sampler2DArray uAtlas;
+uniform float uAtlasCount;
+uniform vec3 uRainColor;
+uniform float uCellPx;
+
+out vec4 outColor;
+
+float hash11(float p) {
+  p = fract(p * 0.1031);
+  p *= p + 33.33;
+  p *= p + p;
+  return fract(p);
+}
+
+float hash21(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+  vec2 px = vec2(vUv.x, 1.0 - vUv.y) * uResolution;
+  vec2 cellSize = vec2(uCellPx * 0.74, uCellPx * 1.08);
+  vec2 gridUv = px / cellSize;
+  vec2 cell = floor(gridUv);
+  vec2 local = fract(gridUv);
+
+  float rows = max(8.0, uResolution.y / cellSize.y);
+  float s1 = hash11(cell.x * 1.73 + 3.1);
+  float s2 = hash11(cell.x * 3.19 + 19.7);
+
+  // Sparse, quiet atmospheric rain columns with generous black space between streams
+  float activeMask = step(0.42, s2);
+  float speed = 2.1 + s1 * 4.4;
+  float len = 7.0 + s2 * 14.0;
+  float cycle = rows + len + 14.0 + hash11(cell.x * 5.7) * 24.0;
+  float head = mod(uTime * speed + s1 * cycle, cycle) - 3.0;
+  float dist = head - cell.y;
+
+  float headGlow = smoothstep(1.15, 0.0, abs(dist));
+  float trail = step(0.0, dist) * exp(-dist / max(1.0, len * 0.50));
+  float rain = max(headGlow, trail) * activeMask;
+
+  float tickRate = mix(1.5, 7.0, headGlow);
+  float tick = floor(uTime * tickRate + hash21(cell) * 13.0);
+  float maxIdx = max(1.0, uAtlasCount - 4.0);
+  float layer = floor(hash21(cell * 1.3 + tick * 2.71) * maxIdx);
+
+  float mask = texture(uAtlas, vec3(local, layer)).a;
+  float a = mask * rain * (0.12 + headGlow * 0.24);
+
+  vec3 headCol = min(uRainColor * 0.50 + vec3(0.55, 0.74, 0.62), vec3(1.0));
+  vec3 col = mix(uRainColor * 0.80, headCol, headGlow * 0.65);
   outColor = vec4(col * a, a);
 }
 `;
@@ -231,6 +359,10 @@ export interface WebGLFrameParams {
   charSize: CharacterSize;
   glow: number; // 0..100
   scanlines: boolean;
+  matrixMode: boolean;
+  gridCols: number;
+  gridRows: number;
+  rainColor: [number, number, number];
 }
 
 /**
@@ -244,6 +376,9 @@ export class WebGLAsciiRenderer {
   private canvas: HTMLCanvasElement | null = null;
   private program: WebGLProgram | null = null;
   private vao: WebGLVertexArrayObject | null = null;
+  private bgProgram: WebGLProgram | null = null;
+  private bgVao: WebGLVertexArrayObject | null = null;
+  private bgUniforms: Record<string, WebGLUniformLocation | null> = {};
 
   private quadBuf: WebGLBuffer | null = null;
   private startBuf: WebGLBuffer | null = null;
@@ -257,6 +392,7 @@ export class WebGLAsciiRenderer {
 
   private atlasTex: WebGLTexture | null = null;
   private atlasKey = '';
+  private atlasCount = 1;
   private particleCount = 0;
 
   // Cached GL state to eliminate redundant driver calls per frame
@@ -362,6 +498,10 @@ export class WebGLAsciiRenderer {
         'uScanlines',
         'uDpr',
         'uFillBoost',
+        'uMatrixMode',
+        'uMatrixTime',
+        'uGridSize',
+        'uAtlasCount',
       ]) {
         this.uniforms[u] = gl.getUniformLocation(prog, u);
       }
@@ -372,6 +512,45 @@ export class WebGLAsciiRenderer {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.bindVertexArray(null);
+
+      // Optional atmospheric fullscreen Matrix rain background shader
+      try {
+        const bgVs = compileShader(gl, gl.VERTEX_SHADER, MATRIX_BG_VS);
+        const bgFs = compileShader(gl, gl.FRAGMENT_SHADER, MATRIX_BG_FS);
+        const bgProg = gl.createProgram();
+        if (bgProg) {
+          gl.attachShader(bgProg, bgVs);
+          gl.attachShader(bgProg, bgFs);
+          gl.linkProgram(bgProg);
+          gl.deleteShader(bgVs);
+          gl.deleteShader(bgFs);
+          if (gl.getProgramParameter(bgProg, gl.LINK_STATUS)) {
+            const bgVao = gl.createVertexArray();
+            if (bgVao) {
+              gl.bindVertexArray(bgVao);
+              gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
+              const bgQuadLoc = gl.getAttribLocation(bgProg, 'aQuadPos');
+              gl.enableVertexAttribArray(bgQuadLoc);
+              gl.vertexAttribPointer(bgQuadLoc, 2, gl.FLOAT, false, 0, 0);
+              gl.bindVertexArray(null);
+              this.bgProgram = bgProg;
+              this.bgVao = bgVao;
+              gl.useProgram(bgProg);
+              for (const u of ['uResolution', 'uTime', 'uAtlas', 'uAtlasCount', 'uRainColor', 'uCellPx']) {
+                this.bgUniforms[u] = gl.getUniformLocation(bgProg, u);
+              }
+              gl.uniform1i(this.bgUniforms.uAtlas, 0);
+            } else {
+              gl.deleteProgram(bgProg);
+            }
+          } else {
+            gl.deleteProgram(bgProg);
+          }
+        }
+      } catch {
+        // Non-fatal: portrait Matrix rain still runs cleanly even if bg pass fails
+      }
+
       return true;
     } catch {
       this.dispose();
@@ -467,6 +646,7 @@ export class WebGLAsciiRenderer {
     sliceCanvas.width = 0;
     sliceCanvas.height = 0;
     this.atlasKey = key;
+    this.atlasCount = count;
     this.lastStaticKey = '';
   }
 
@@ -566,12 +746,44 @@ export class WebGLAsciiRenderer {
 
     this.clear(params.background);
 
+    // Draw subtle atmospheric full-canvas Matrix rain behind the portrait on opaque backgrounds
+    if (
+      params.matrixMode &&
+      params.background !== 'transparent' &&
+      this.bgProgram &&
+      this.bgVao
+    ) {
+      gl.useProgram(this.bgProgram);
+      gl.bindVertexArray(this.bgVao);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.atlasTex);
+      gl.uniform2f(this.bgUniforms.uResolution, params.width, params.height);
+      gl.uniform1f(this.bgUniforms.uTime, params.ambientTime);
+      gl.uniform1f(this.bgUniforms.uAtlasCount, this.atlasCount);
+      gl.uniform3f(
+        this.bgUniforms.uRainColor,
+        params.rainColor[0],
+        params.rainColor[1],
+        params.rainColor[2]
+      );
+      gl.uniform1f(this.bgUniforms.uCellPx, Math.max(9, Math.min(16, Math.round(params.cellH * 1.25))));
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindVertexArray(null);
+    }
+
     gl.useProgram(prog);
     gl.bindVertexArray(vao);
 
-    const fillBoost =
-      params.background === 'transparent' ? 0 : params.background === 'dark-grey' ? 0.38 : 0.48;
-    const staticKey = `${params.width}|${params.height}|${params.dpr}|${params.drawX.toFixed(1)}|${params.drawY.toFixed(1)}|${params.drawW.toFixed(1)}|${params.drawH.toFixed(1)}|${params.spriteW.toFixed(2)}|${params.spriteH.toFixed(2)}|${params.glyphSize.toFixed(2)}|${params.cellW.toFixed(2)}|${params.cellH.toFixed(2)}|${params.style}|${params.glow}|${params.scanlines ? 1 : 0}|${fillBoost}`;
+    const fillBoost = params.matrixMode
+      ? params.background === 'transparent'
+        ? 0
+        : 0.34
+      : params.background === 'transparent'
+        ? 0
+        : params.background === 'dark-grey'
+          ? 0.38
+          : 0.48;
+    const staticKey = `${params.width}|${params.height}|${params.dpr}|${params.drawX.toFixed(1)}|${params.drawY.toFixed(1)}|${params.drawW.toFixed(1)}|${params.drawH.toFixed(1)}|${params.spriteW.toFixed(2)}|${params.spriteH.toFixed(2)}|${params.glyphSize.toFixed(2)}|${params.cellW.toFixed(2)}|${params.cellH.toFixed(2)}|${params.style}|${params.glow}|${params.scanlines ? 1 : 0}|${fillBoost}|${params.matrixMode ? 1 : 0}|${params.gridCols}x${params.gridRows}|${this.atlasCount}`;
     if (staticKey !== this.lastStaticKey) {
       this.lastStaticKey = staticKey;
       gl.activeTexture(gl.TEXTURE0);
@@ -587,10 +799,14 @@ export class WebGLAsciiRenderer {
       gl.uniform1f(this.uniforms.uScanlines, params.scanlines ? 1 : 0);
       gl.uniform1f(this.uniforms.uDpr, params.dpr);
       gl.uniform1f(this.uniforms.uFillBoost, fillBoost);
+      gl.uniform1f(this.uniforms.uMatrixMode, params.matrixMode ? 1 : 0);
+      gl.uniform2f(this.uniforms.uGridSize, Math.max(1, params.gridCols), Math.max(1, params.gridRows));
+      gl.uniform1f(this.uniforms.uAtlasCount, this.atlasCount);
     }
 
     gl.uniform1f(this.uniforms.uProgress, params.progress);
     gl.uniform1f(this.uniforms.uAmbientTime, params.ambientTime);
+    gl.uniform1f(this.uniforms.uMatrixTime, params.ambientTime);
 
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.particleCount);
     gl.bindVertexArray(null);
@@ -618,6 +834,8 @@ export class WebGLAsciiRenderer {
       if (this.atlasTex) gl.deleteTexture(this.atlasTex);
       if (this.vao) gl.deleteVertexArray(this.vao);
       if (this.program) gl.deleteProgram(this.program);
+      if (this.bgVao) gl.deleteVertexArray(this.bgVao);
+      if (this.bgProgram) gl.deleteProgram(this.bgProgram);
     }
     this.quadBuf = null;
     this.startBuf = null;
@@ -629,12 +847,16 @@ export class WebGLAsciiRenderer {
     this.dispBuf = null;
     this.bufCaps.clear();
     this.uniforms = {};
+    this.bgUniforms = {};
     this.gl = null;
     this.canvas = null;
     this.program = null;
     this.vao = null;
+    this.bgProgram = null;
+    this.bgVao = null;
     this.atlasTex = null;
     this.atlasKey = '';
+    this.atlasCount = 1;
     this.particleCount = 0;
     this.lastViewportW = 0;
     this.lastViewportH = 0;
