@@ -113,8 +113,8 @@ export function convertPixelsToAsciiGrid(req: WorkerRequest): WorkerSuccessRespo
       let sumA = 0;
       let count = 0;
 
-      const stepY = Math.max(1, Math.floor((y1 - y0) / 6));
-      const stepX = Math.max(1, Math.floor((x1 - x0) / 6));
+      const stepY = Math.max(1, Math.floor((y1 - y0) / 8));
+      const stepX = Math.max(1, Math.floor((x1 - x0) / 8));
 
       for (let y = y0; y < y1; y += stepY) {
         const rowOffset = y * pixelWidth * 4;
@@ -159,7 +159,41 @@ export function convertPixelsToAsciiGrid(req: WorkerRequest): WorkerSuccessRespo
     }
   }
 
-  // Pass 2: mild 4-neighbor unsharp mask on luminance for razor-sharp facial features & edges
+  // Build a fast 256-bin luminance histogram for gentle auto-contrast on flat/hazy photos
+  const lumHist = new Uint32Array(256);
+  let opaqueCells = 0;
+  for (let i = 0; i < totalCells; i++) {
+    if (cellA[i] >= 22) {
+      lumHist[clampByte(cellLum[i])]++;
+      opaqueCells++;
+    }
+  }
+  let pLow = 0;
+  let pHigh = 255;
+  if (opaqueCells > 32) {
+    const lowTarget = Math.floor(opaqueCells * 0.02);
+    const highTarget = Math.floor(opaqueCells * 0.98);
+    let acc = 0;
+    for (let b = 0; b < 256; b++) {
+      acc += lumHist[b];
+      if (acc >= lowTarget) {
+        pLow = b;
+        break;
+      }
+    }
+    acc = 0;
+    for (let b = 255; b >= 0; b--) {
+      acc += lumHist[b];
+      if (opaqueCells - acc <= highTarget) {
+        pHigh = b;
+        break;
+      }
+    }
+  }
+  const hasUsableRange = pHigh - pLow > 28;
+  const invRange = hasUsableRange ? 255 / (pHigh - pLow) : 1;
+
+  // Pass 2: crisp 4-neighbor unsharp mask + gentle blended auto-contrast for sharp facial features & edges
   const textLines: string[] = new Array(rows);
   let activeCount = 0;
 
@@ -196,10 +230,13 @@ export function convertPixelsToAsciiGrid(req: WorkerRequest): WorkerSuccessRespo
         nCount++;
       }
       const neighborAvg = nCount > 0 ? nSum / nCount : baseLum;
-      const sharpLum = Math.max(0, Math.min(255, baseLum + (baseLum - neighborAvg) * 0.48));
+      const edgeLum = baseLum + (baseLum - neighborAvg) * 0.72;
+      // Blend 42% toward percentile-normalized range so flat photos gain depth without blowing out dark scenes
+      const normRaw = hasUsableRange ? (edgeLum - pLow) * invRange : edgeLum;
+      const sharpLum = Math.max(0, Math.min(255, edgeLum * 0.58 + normRaw * 0.42));
       const lum = Math.round(baseLum);
       const normLum = sharpLum / 255;
-      const shaped = Math.pow(normLum, 0.88);
+      const shaped = Math.pow(normLum, 0.80);
 
       let classicIdx: number;
       let chosenIdx: number;
@@ -217,22 +254,23 @@ export function convertPixelsToAsciiGrid(req: WorkerRequest): WorkerSuccessRespo
       fullCharIdx[gridIndex] = classicIdx;
 
       if (isWordMode) {
-        lineChars += lum < 22 ? ' ' : ramp[chosenIdx];
+        lineChars += lum < 18 ? ' ' : ramp[chosenIdx];
       } else {
         lineChars += ramp[classicIdx];
       }
 
       const isTransparent = avgA < 22;
       const isSpace = ramp[chosenIdx] === ' ';
-      const isPitchBlack = skipPureDark && lum < 6;
+      const isPitchBlack = skipPureDark && lum < 4;
 
       if (isWordMode) {
-        if (!isTransparent && !isSpace && (!skipPureDark || lum >= 10)) {
+        if (!isTransparent && !isSpace && (!skipPureDark || lum >= 8)) {
           tempCol[activeCount] = col;
           tempRow[activeCount] = row;
-          tempR[activeCount] = r;
-          tempG[activeCount] = g;
-          tempB[activeCount] = b;
+          const gain = lum > 0 ? Math.min(1.42, 1.08 + (1 - lum / 255) * 0.34) : 1;
+          tempR[activeCount] = Math.min(255, Math.round(r * gain));
+          tempG[activeCount] = Math.min(255, Math.round(g * gain));
+          tempB[activeCount] = Math.min(255, Math.round(b * gain));
           tempLum[activeCount] = lum;
           tempCharIdx[activeCount] = chosenIdx;
           activeCount++;
@@ -253,9 +291,11 @@ export function convertPixelsToAsciiGrid(req: WorkerRequest): WorkerSuccessRespo
       } else if (!isTransparent && !isSpace && !isPitchBlack) {
         tempCol[activeCount] = col;
         tempRow[activeCount] = row;
-        tempR[activeCount] = r;
-        tempG[activeCount] = g;
-        tempB[activeCount] = b;
+        // Compensate perceived brightness drop caused by dark gaps inside ASCII glyphs (preserves hue & ratio)
+        const gain = Math.min(1.38, 1.06 + (1 - normLum) * 0.32);
+        tempR[activeCount] = Math.min(255, Math.round(r * gain));
+        tempG[activeCount] = Math.min(255, Math.round(g * gain));
+        tempB[activeCount] = Math.min(255, Math.round(b * gain));
         tempLum[activeCount] = lum;
         tempCharIdx[activeCount] = chosenIdx;
         activeCount++;

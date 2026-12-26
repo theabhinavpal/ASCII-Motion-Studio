@@ -27,11 +27,13 @@ uniform float uAmbientTime;   // seconds
 uniform int uStyle;           // 0: assembly, 1: scatter, 2: dissolve
 
 out vec2 vUv;
+out vec2 vCellLocal;
 flat out float vGlyphLayer;
 out vec3 vColor;
 out float vAlpha;
 out float vKinetic;
 out float vSettle;
+out float vDispFade;
 
 float easeFluidAssembly(float t) {
   float inv = 1.0 - t;
@@ -117,11 +119,13 @@ void main() {
   clip.y = -clip.y;
 
   vUv = aQuadPos + 0.5;
+  vCellLocal = aQuadPos * uSpriteSize;
   vGlyphLayer = aMeta.z;
   vColor = aColor;
   vAlpha = alpha;
   vKinetic = kinetic;
-  vSettle = smoothstep(0.68, 1.0, u);
+  vSettle = smoothstep(0.72, 1.0, u);
+  vDispFade = 1.0 - smoothstep(1.0, 5.5, length(aDisp));
 
   gl_Position = vec4(clip, 0.0, 1.0);
 }
@@ -133,27 +137,36 @@ precision mediump float;
 precision mediump sampler2DArray;
 
 in vec2 vUv;
+in vec2 vCellLocal;
 flat in float vGlyphLayer;
 in vec3 vColor;
 in float vAlpha;
 in float vKinetic;
 in float vSettle;
+in float vDispFade;
 
 uniform sampler2DArray uAtlas;
+uniform vec2 uCellSize;
 uniform float uGlow;       // 0..1
 uniform float uScanlines;  // 0 or 1
 uniform float uDpr;
-uniform float uFillBoost;  // subtle settled-only backing tone (0 on transparent)
+uniform float uFillBoost;  // exact-cell-clipped backing tone (0 on transparent)
 
 out vec4 outColor;
 
 void main() {
-  // Crisp mipmap contrast restore with zero pow() or discard cost
+  // Sharp, faithful glyph silhouette (no fat double-boost bloat)
   float mask = texture(uAtlas, vec3(vUv, vGlyphLayer)).a;
-  float glyphAlpha = clamp(mask * 1.48 * (1.0 + uGlow * 0.25), 0.0, 1.0);
-  // Subtle tonal backing only when settled bridges dark pinholes between strokes for crystal-clear likeness
-  float coverage = max(glyphAlpha, vSettle * uFillBoost);
-  vec3 col = min(vColor * (1.0 + vKinetic + uGlow * 0.2 * mask), vec3(1.0));
+  float glyphAlpha = clamp(mask * 1.14 * (1.0 + uGlow * 0.20), 0.0, 1.0);
+
+  // Strict cell-bounded tonal backing ONLY when settled & undisplaced -> zero smear across neighboring cells!
+  vec2 localAbs = abs(vCellLocal);
+  float inCell = step(localAbs.x, uCellSize.x * 0.5) * step(localAbs.y, uCellSize.y * 0.5);
+  float backingAlpha = inCell * vSettle * vDispFade * uFillBoost;
+
+  float coverage = max(glyphAlpha, backingAlpha);
+  vec3 glyphCol = min(vColor * (1.0 + vKinetic + uGlow * 0.18 * mask), vec3(1.0));
+  vec3 col = mix(vColor * 0.90, glyphCol, clamp(glyphAlpha / max(0.001, coverage), 0.0, 1.0));
 
   if (uScanlines > 0.5) {
     float cssY = gl_FragCoord.y / max(1.0, uDpr);
@@ -180,7 +193,7 @@ function compileShader(gl: WebGL2RenderingContext, type: number, src: string): W
 
 const GLYPH_ALPHA_LUT = new Uint8Array(256);
 for (let a = 1; a < 256; a++) {
-  GLYPH_ALPHA_LUT[a] = Math.min(255, Math.round(Math.pow(a / 255, 0.58) * 1.16 * 255));
+  GLYPH_ALPHA_LUT[a] = Math.min(255, Math.round(Math.pow(a / 255, 0.78) * 1.05 * 255));
 }
 
 export interface WebGLParticlePayload {
@@ -204,6 +217,8 @@ export interface WebGLFrameParams {
   drawH: number;
   spriteW: number;
   spriteH: number;
+  cellW: number;
+  cellH: number;
   progress: number;
   ambientTime: number;
   style: AnimationStyle;
@@ -332,6 +347,7 @@ export class WebGLAsciiRenderer {
         'uResolution',
         'uDrawRect',
         'uSpriteSize',
+        'uCellSize',
         'uProgress',
         'uAmbientTime',
         'uStyle',
@@ -369,8 +385,8 @@ export class WebGLAsciiRenderer {
     if (this.atlasTex && this.atlasKey === key) return;
 
     const count = glyphs.length;
-    // Compact 64x64 isolated slices with CPU-prebaked gamma alpha lift -> crisp strokes, 4x less bandwidth
-    const cellSize = 64;
+    // Crisp 128x128 isolated slices (~1.2 MB VRAM for 20 glyphs) for razor-sharp HiDPI & fullscreen clarity
+    const cellSize = 128;
     const sliceCanvas = document.createElement('canvas');
     sliceCanvas.width = cellSize;
     sliceCanvas.height = cellSize;
@@ -399,16 +415,16 @@ export class WebGLAsciiRenderer {
       null
     );
 
-    ctx.font = '700 54px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.font = '700 104px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#ffffff';
 
     for (let i = 0; i < count; i++) {
       ctx.clearRect(0, 0, cellSize, cellSize);
-      ctx.fillText(glyphs[i], cellSize * 0.5, cellSize * 0.52);
+      ctx.fillText(glyphs[i], cellSize * 0.5, cellSize * 0.51);
 
-      // Bake coverage lift into alpha once using precomputed LUT so fragment shader skips pow()
+      // Bake gentle coverage curve into alpha once using precomputed LUT so fragment shader skips pow()
       const img = ctx.getImageData(0, 0, cellSize, cellSize);
       const data = img.data;
       for (let p = 0; p < data.length; p += 4) {
@@ -438,7 +454,7 @@ export class WebGLAsciiRenderer {
 
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
 
@@ -547,8 +563,8 @@ export class WebGLAsciiRenderer {
     gl.useProgram(prog);
     gl.bindVertexArray(vao);
 
-    const fillBoost = params.background === 'transparent' ? 0 : 0.12;
-    const staticKey = `${params.width}|${params.height}|${params.dpr}|${params.drawX.toFixed(1)}|${params.drawY.toFixed(1)}|${params.drawW.toFixed(1)}|${params.drawH.toFixed(1)}|${params.spriteW.toFixed(2)}|${params.style}|${params.glow}|${params.scanlines ? 1 : 0}|${fillBoost}`;
+    const fillBoost = params.background === 'transparent' ? 0 : 0.24;
+    const staticKey = `${params.width}|${params.height}|${params.dpr}|${params.drawX.toFixed(1)}|${params.drawY.toFixed(1)}|${params.drawW.toFixed(1)}|${params.drawH.toFixed(1)}|${params.spriteW.toFixed(2)}|${params.cellW.toFixed(2)}|${params.cellH.toFixed(2)}|${params.style}|${params.glow}|${params.scanlines ? 1 : 0}|${fillBoost}`;
     if (staticKey !== this.lastStaticKey) {
       this.lastStaticKey = staticKey;
       gl.activeTexture(gl.TEXTURE0);
@@ -556,6 +572,7 @@ export class WebGLAsciiRenderer {
       gl.uniform2f(this.uniforms.uResolution, params.width, params.height);
       gl.uniform4f(this.uniforms.uDrawRect, params.drawX, params.drawY, params.drawW, params.drawH);
       gl.uniform2f(this.uniforms.uSpriteSize, params.spriteW, params.spriteH);
+      gl.uniform2f(this.uniforms.uCellSize, params.cellW, params.cellH);
       const styleInt = params.style === 'assembly' ? 0 : params.style === 'scatter' ? 1 : 2;
       gl.uniform1i(this.uniforms.uStyle, styleInt);
       gl.uniform1f(this.uniforms.uGlow, params.glow / 100);

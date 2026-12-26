@@ -17,9 +17,9 @@ const SPEED_DURATION_MS: Record<AnimationSpeed, number> = {
 };
 
 const CHAR_SCALE_BY_SIZE: Record<CharacterSize, number> = {
-  small: 0.86,
-  medium: 1.04,
-  large: 1.24,
+  small: 0.88,
+  medium: 1.0,
+  large: 1.12,
 };
 
 const SCRAMBLE_GLYPHS = ['@', '#', '%', '*', '+', '=', '-', ':', '.', '0', 'X', 'W', '&', '8'];
@@ -183,7 +183,7 @@ export function computeAsciiLayout(
   const cellW = drawW / grid.cols;
   const cellH = drawH / grid.rows;
 
-  const baseFont = Math.min(cellH * 1.24, cellW * 2.02);
+  const baseFont = Math.min(cellH * 1.06, cellW * 1.72);
   const fontSize = Math.max(2, baseFont * CHAR_SCALE_BY_SIZE[charSize]);
   const fontString = `700 ${fontSize.toFixed(2)}px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace`;
 
@@ -1701,8 +1701,8 @@ export class AsciiParticleEngine {
         this.glRenderer.clear(this.config.background);
         return;
       }
-      // Match compact square 64x64 TEXTURE_2D_ARRAY slice hosting 54px bold glyph (tighter quad = less overdraw!)
-      const spriteH = layout.fontSize * (64 / 54);
+      // Match crisp 128x128 TEXTURE_2D_ARRAY slice hosting 104px bold glyph
+      const spriteH = layout.fontSize * (128 / 104);
       const spriteW = spriteH;
 
       this.glRenderer.render({
@@ -1715,6 +1715,8 @@ export class AsciiParticleEngine {
         drawH: layout.drawH,
         spriteW,
         spriteH,
+        cellW: layout.cellW,
+        cellH: layout.cellH,
         progress: this.progress,
         ambientTime: this.ambientClock,
         style: this.config.animationStyle,
@@ -1856,6 +1858,20 @@ export class AsciiParticleEngine {
     const disp = opts?.includeDisplacement ? this.dispInterleaved : null;
 
     if (progress >= 0.999) {
+      const { cellW, cellH } = layout;
+      if (bgFill) {
+        // Subtle exact-cell tonal backing matches live WebGL2 clarity on PNG & video exports
+        ctx.globalAlpha = 0.22;
+        const halfW = cellW * 0.5;
+        const halfH = cellH * 0.5;
+        for (let i = 0; i < n; i++) {
+          const dx = disp ? disp[i * 2] : 0;
+          const dy = disp ? disp[i * 2 + 1] : 0;
+          if (Math.abs(dx) + Math.abs(dy) > 2) continue;
+          ctx.fillStyle = colors[i];
+          ctx.fillRect(drawX + txArr[i] * drawW - halfW, drawY + tyArr[i] * drawH - halfH, cellW, cellH);
+        }
+      }
       ctx.globalAlpha = 1;
       for (let i = 0; i < n; i++) {
         const dx = disp ? disp[i * 2] : 0;

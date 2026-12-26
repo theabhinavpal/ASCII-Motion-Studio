@@ -24,17 +24,17 @@ const MAX_SAMPLE_DIMENSION = 1024; // >5x oversampling for max 200-col grid whil
 export const CHAR_CELL_ASPECT = 0.60;
 
 const DESKTOP_TARGET_CELLS: Record<DensityLevel, number> = {
-  low: 2000,
-  medium: 4800,
-  high: 9000,
-  ultra: 15000,
+  low: 2800,
+  medium: 6400,
+  high: 12000,
+  ultra: 18500,
 };
 
 const MOBILE_TARGET_CELLS: Record<DensityLevel, number> = {
-  low: 900,
-  medium: 2000,
-  high: 3800,
-  ultra: 6000,
+  low: 1400,
+  medium: 3000,
+  high: 5400,
+  ultra: 8500,
 };
 
 export function validateImageFile(file: File): string | null {
@@ -93,10 +93,10 @@ export function computeGridDimensions(
   let rows = Math.round((cols / aspectRatio) * CHAR_CELL_ASPECT);
 
   // Clamp sensible bounds for extreme panoramas or tall screenshots
-  const minCols = isMobile ? 24 : 32;
-  const maxCols = isMobile ? 110 : 200;
-  const minRows = 14;
-  const maxRows = isMobile ? 96 : 145;
+  const minCols = isMobile ? 28 : 40;
+  const maxCols = isMobile ? 135 : 230;
+  const minRows = 16;
+  const maxRows = isMobile ? 110 : 165;
 
   if (cols > maxCols) {
     cols = maxCols;
